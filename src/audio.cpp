@@ -6,6 +6,7 @@
 #include "common.h"
 #include <mmdeviceapi.h>
 #include <audioclient.h>
+#include <devicetopology.h>
 #include <functiondiscoverykeys_devpkey.h>
 #include <avrt.h>
 #include <algorithm>
@@ -37,10 +38,46 @@ static std::wstring DeviceId(IMMDevice* dev)
     return s;
 }
 
-static ComPtr<IMMDevice> FindCardAudio(IMMDeviceEnumerator* en)
+// The path of the hardware behind a Windows sound device.
+static std::wstring HardwarePath(IMMDevice* dev)
 {
-    ComPtr<IMMDeviceCollection> list;
+    ComPtr<IDeviceTopology> topology;
+    ComPtr<IConnector> connector;
+    wchar_t* id = nullptr;
+    std::wstring path;
+    if (SUCCEEDED(dev->Activate(__uuidof(IDeviceTopology), CLSCTX_ALL, nullptr, &topology)) &&
+        SUCCEEDED(topology->GetConnector(0, &connector)) && SUCCEEDED(connector->GetDeviceIdConnectedTo(&id)) && id)
+    {
+        path = id;    // looks like {2}.\\?\usb#vid_...
+        const size_t start = path.find(L"\\\\?\\");
+        path = start == std::wstring::npos ? L"" : path.substr(start);
+    }
+    CoTaskMemFree(id);
+    return path;
+}
+
+static ComPtr<IMMDevice> ActiveDevice(IMMDeviceEnumerator* en, const std::wstring& id)
+{
+    ComPtr<IMMDevice> dev;
+    DWORD state = 0;
+    if (id.empty() || FAILED(en->GetDevice(id.c_str(), &dev)) || FAILED(dev->GetState(&state)) || state != DEVICE_STATE_ACTIVE)
+        dev.Reset();
+    return dev;
+}
+
+static ComPtr<IMMDevice> FindInput(IMMDeviceEnumerator* en)
+{
+    std::wstring wanted;
+    {
+        std::lock_guard<std::mutex> guard(g_settings.lock);
+        wanted = g_settings.audioInputId;
+    }
     ComPtr<IMMDevice> best;
+    VideoDevice card;
+    if (!GetCurrentCard(card)) return best;      // no card, no sound: never listen to a microphone instead
+    if ((best = ActiveDevice(en, wanted))) return best;
+
+    ComPtr<IMMDeviceCollection> list;
     int bestScore = 0;
     UINT count = 0;
     if (FAILED(en->EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE, &list))) return best;
@@ -49,7 +86,7 @@ static ComPtr<IMMDevice> FindCardAudio(IMMDeviceEnumerator* en)
     {
         ComPtr<IMMDevice> dev;
         if (FAILED(list->Item(i, &dev))) continue;
-        int score = CaptureCardScore(DeviceName(dev.Get()));
+        const int score = AudioMatchScore(HardwarePath(dev.Get()), DeviceName(dev.Get()), card);
         if (score > bestScore) { bestScore = score; best = dev; }
     }
     return best;
@@ -62,25 +99,19 @@ static ComPtr<IMMDevice> FindOutput(IMMDeviceEnumerator* en)
         std::lock_guard<std::mutex> guard(g_settings.lock);
         wanted = g_settings.audioOutputId;
     }
-    ComPtr<IMMDevice> dev;
-    if (!wanted.empty() && SUCCEEDED(en->GetDevice(wanted.c_str(), &dev)))
-    {
-        DWORD state = 0;
-        if (SUCCEEDED(dev->GetState(&state)) && state == DEVICE_STATE_ACTIVE) return dev;
-        dev.Reset();
-    }
-    en->GetDefaultAudioEndpoint(eRender, eConsole, &dev);
+    ComPtr<IMMDevice> dev = ActiveDevice(en, wanted);
+    if (!dev) en->GetDefaultAudioEndpoint(eRender, eConsole, &dev);
     return dev;
 }
 
-std::vector<AudioOutput> AudioListOutputs()
+std::vector<AudioDevice> AudioListDevices(bool inputs)
 {
-    std::vector<AudioOutput> out;
+    std::vector<AudioDevice> out;
     ComPtr<IMMDeviceEnumerator> en;
     ComPtr<IMMDeviceCollection> list;
     UINT count = 0;
     if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, IID_PPV_ARGS(&en)))) return out;
-    if (FAILED(en->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, &list))) return out;
+    if (FAILED(en->EnumAudioEndpoints(inputs ? eCapture : eRender, DEVICE_STATE_ACTIVE, &list))) return out;
     list->GetCount(&count);
     for (UINT i = 0; i < count; i++)
     {
@@ -239,9 +270,9 @@ static double g_extraMargin = 0;   // seconds; grows only if this PC proves to n
 
 static HRESULT Run(IMMDeviceEnumerator* en, bool& quit)
 {
-    ComPtr<IMMDevice> inDev = FindCardAudio(en), outDev = FindOutput(en);
+    ComPtr<IMMDevice> inDev = FindInput(en), outDev = FindOutput(en);
     if (!inDev || !outDev) return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
-    const std::wstring outId = DeviceId(outDev.Get());
+    const std::wstring inId = DeviceId(inDev.Get()), outId = DeviceId(outDev.Get());
 
     Stream in, out;
     HRESULT hr = OpenExclusiveCapture(inDev.Get(), in);
@@ -267,7 +298,6 @@ static HRESULT Run(IMMDeviceEnumerator* en, bool& quit)
     // Keep one device period queued at the speakers, or two when periods are very short.
     const UINT32 queueFrames = std::min(out.buffer, outPeriod < 0.005 ? out.period * 2 : out.period);
     const double ratio = double(in.rate) / out.rate;
-    g_stats.audioExclusive = in.exclusive;
     g_stats.capPeriodMs = float(inPeriod * 1000);
     g_stats.renPeriodMs = float(outPeriod * 1000);
     Log(L"audio: in \"%s\" %u Hz %u ch, period %.2f ms, %s", DeviceName(inDev.Get()).c_str(), in.rate, in.channels,
@@ -294,8 +324,9 @@ static HRESULT Run(IMMDeviceEnumerator* en, bool& quit)
         if (w == WAIT_OBJECT_0) { quit = true; return S_OK; }
         if (w == WAIT_OBJECT_0 + 3)
         {
-            ComPtr<IMMDevice> now = FindOutput(en);
-            if (now && DeviceId(now.Get()) != outId) return S_OK;   // reopen on the new output
+            ComPtr<IMMDevice> nowOut = FindOutput(en), nowIn = FindInput(en);
+            if ((nowOut && DeviceId(nowOut.Get()) != outId) || !nowIn || DeviceId(nowIn.Get()) != inId)
+                return S_OK;   // reopen on the new device
             continue;
         }
 
@@ -396,8 +427,9 @@ static void AudioThread()
                 g_stats.audioRunning = false;
                 g_stats.audioMs = 0;
                 if (quit) break;
-                Log(L"audio: restarting 0x%08X", (unsigned)hr);
-                if (WaitForSingleObject(g_quit, hr == S_OK ? 20 : 700) == WAIT_OBJECT_0) break;
+                if (hr != HRESULT_FROM_WIN32(ERROR_NOT_FOUND)) Log(L"audio: restarting 0x%08X", (unsigned)hr);
+                HANDLE waits[] = { g_quit, g_recheck };    // a newly found card starts its sound at once
+                if (WaitForMultipleObjects(2, waits, FALSE, hr == S_OK ? 20 : 700) == WAIT_OBJECT_0) break;
             }
             en->UnregisterEndpointNotificationCallback(&watcher);
         }
