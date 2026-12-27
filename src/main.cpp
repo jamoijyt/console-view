@@ -22,7 +22,8 @@ static std::mutex g_logLock;
 static double g_lastMouse;
 static POINT g_lastPoint{ -1, -1 };
 
-enum { ID_FULLSCREEN = 1, ID_MUTE, ID_TEARFREE, ID_ONTOP, ID_STATS, ID_QUIT, ID_709, ID_601, ID_LIMITED, ID_FULL, ID_OUTPUT = 1000 };
+enum { ID_FULLSCREEN = 1, ID_MUTE, ID_TEARFREE, ID_ONTOP, ID_STATS, ID_QUIT, ID_709, ID_601, ID_LIMITED, ID_FULL,
+    ID_OUTPUT = 1000, ID_INPUT = 2000, ID_CARD = 3000, ID_MODE = 4000 };
 
 void Log(const wchar_t* fmt, ...)
 {
@@ -37,17 +38,6 @@ void Log(const wchar_t* fmt, ...)
     fwprintf(f, L"\n");
     va_end(args);
     fclose(f);
-}
-
-int CaptureCardScore(const std::wstring& name)
-{
-    std::wstring s = name;
-    for (auto& c : s) c = (wchar_t)towlower(c);
-    auto has = [&](const wchar_t* t) { return s.find(t) != std::wstring::npos; };
-    if (has(L"ugreen")) return 100;
-    if (has(L"hdmi") && has(L"capture")) return 50;
-    if (has(L"usb3 video") || has(L"usb3.0 capture") || has(L"usb3. 0 capture")) return 30;
-    return 0;
 }
 
 static std::wstring IniGet(const wchar_t* key, const wchar_t* def)
@@ -74,6 +64,9 @@ static void LoadSettings()
     g_settings.fullRange = IniGet(L"FullRange", L"0") == L"1";
     g_settings.coloursChosen = IniGet(L"ColoursChosen", L"0") == L"1";
     g_settings.audioOutputId = IniGet(L"AudioOutput", L"");
+    g_settings.audioInputId = IniGet(L"AudioInput", L"");
+    g_settings.videoDevice = IniGet(L"CaptureCard", L"");
+    g_settings.videoMode = IniGet(L"PictureMode", L"");
     g_onTop = IniGet(L"AlwaysOnTop", L"0") == L"1";
 }
 
@@ -85,6 +78,9 @@ static void SaveSettings()
     IniSet(L"FullRange", g_settings.fullRange ? L"1" : L"0");
     IniSet(L"ColoursChosen", g_settings.coloursChosen ? L"1" : L"0");
     IniSet(L"AudioOutput", g_settings.audioOutputId);
+    IniSet(L"AudioInput", g_settings.audioInputId);
+    IniSet(L"CaptureCard", g_settings.videoDevice);
+    IniSet(L"PictureMode", g_settings.videoMode);
     IniSet(L"AlwaysOnTop", g_onTop ? L"1" : L"0");
     IniSet(L"Fullscreen", g_fullscreen ? L"1" : L"0");
     WINDOWPLACEMENT wp{ sizeof wp };
@@ -132,7 +128,18 @@ static void ChangeVolume(int percent)
     ToastVolume();
 }
 
-static void Command(int id, const std::vector<AudioOutput>& outputs = {})
+// The lists shown in the last menu. The first entry of each is "automatic" and stores nothing.
+static std::vector<std::wstring> g_outputIds, g_inputIds, g_cardIds, g_modeIds;
+
+static bool Choose(int id, int base, const std::vector<std::wstring>& ids, std::wstring& setting)
+{
+    if (id < base || id >= base + (int)ids.size()) return false;
+    std::lock_guard<std::mutex> guard(g_settings.lock);
+    setting = ids[id - base];
+    return true;
+}
+
+static void Command(int id)
 {
     switch (id)
     {
@@ -155,13 +162,16 @@ static void Command(int id, const std::vector<AudioOutput>& outputs = {})
         break;
     case ID_QUIT: DestroyWindow(g_hwnd); return;
     default:
-        if (id >= ID_OUTPUT && id <= ID_OUTPUT + (int)outputs.size())
+        if (Choose(id, ID_OUTPUT, g_outputIds, g_settings.audioOutputId) ||
+            Choose(id, ID_INPUT, g_inputIds, g_settings.audioInputId)) AudioRecheck();
+        else if (Choose(id, ID_MODE, g_modeIds, g_settings.videoMode)) VideoReopen();
+        else if (Choose(id, ID_CARD, g_cardIds, g_settings.videoDevice))
         {
-            {
-                std::lock_guard<std::mutex> guard(g_settings.lock);
-                g_settings.audioOutputId = id == ID_OUTPUT ? L"" : outputs[id - ID_OUTPUT - 1].id;
-            }
-            AudioRecheck();
+            // A mode or sound input picked for one card makes no sense for another.
+            std::lock_guard<std::mutex> guard(g_settings.lock);
+            g_settings.videoMode.clear();
+            g_settings.audioInputId.clear();
+            VideoReopen();
         }
         else return;
     }
@@ -170,16 +180,31 @@ static void Command(int id, const std::vector<AudioOutput>& outputs = {})
 
 static void ShowMenu(POINT at)
 {
-    auto outputs = AudioListOutputs();
     HMENU menu = CreatePopupMenu(), sound = CreatePopupMenu(), colour = CreatePopupMenu();
+    HMENU input = CreatePopupMenu(), cards = CreatePopupMenu(), modes = CreatePopupMenu();
     auto add = [](HMENU m, int id, const wchar_t* text, bool checked)
     { AppendMenuW(m, MF_STRING | (checked ? MF_CHECKED : 0), id, text); };
 
-    const std::wstring& chosen = g_settings.audioOutputId;    // only ever written on this thread
-    add(sound, ID_OUTPUT, L"Windows default", chosen.empty());
-    AppendMenuW(sound, MF_SEPARATOR, 0, nullptr);
-    for (size_t i = 0; i < outputs.size(); i++)
-        add(sound, ID_OUTPUT + 1 + (int)i, outputs[i].name.c_str(), outputs[i].id == chosen);
+    // Each list starts with an automatic entry, then the actual choices.
+    auto begin = [&](HMENU m, int base, std::vector<std::wstring>& ids, const wchar_t* automatic, const std::wstring& chosen)
+    {
+        ids.assign(1, L"");
+        add(m, base, automatic, chosen.empty());
+        AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    };
+    auto item = [&](HMENU m, int base, std::vector<std::wstring>& ids, const std::wstring& id, const std::wstring& text, const std::wstring& chosen)
+    {
+        add(m, base + (int)ids.size(), text.c_str(), id == chosen);
+        ids.push_back(id);
+    };
+    begin(sound, ID_OUTPUT, g_outputIds, L"Windows default", g_settings.audioOutputId);
+    for (auto& d : AudioListDevices(false)) item(sound, ID_OUTPUT, g_outputIds, d.id, d.name, g_settings.audioOutputId);
+    begin(input, ID_INPUT, g_inputIds, L"The capture card", g_settings.audioInputId);
+    for (auto& d : AudioListDevices(true)) item(input, ID_INPUT, g_inputIds, d.id, d.name, g_settings.audioInputId);
+    begin(cards, ID_CARD, g_cardIds, L"Find automatically", g_settings.videoDevice);
+    for (auto& d : ListVideoDevices()) item(cards, ID_CARD, g_cardIds, d.key, DescribeDevice(d), g_settings.videoDevice);
+    begin(modes, ID_MODE, g_modeIds, L"Automatic", g_settings.videoMode);
+    for (auto& name : VideoModeNames()) item(modes, ID_MODE, g_modeIds, name, name + L" fps", g_settings.videoMode);
 
     add(colour, ID_709, L"HD colours (BT.709)", !g_settings.bt601);
     add(colour, ID_601, L"SD colours (BT.601)", g_settings.bt601);
@@ -189,6 +214,10 @@ static void ShowMenu(POINT at)
 
     add(menu, ID_FULLSCREEN, L"Full screen\tF11", g_fullscreen);
     add(menu, ID_MUTE, L"Mute\tM", g_settings.muted);
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_POPUP, (UINT_PTR)cards, L"Capture card");
+    AppendMenuW(menu, MF_POPUP, (UINT_PTR)modes, L"Picture mode");
+    AppendMenuW(menu, MF_POPUP, (UINT_PTR)input, L"Take sound from");
     AppendMenuW(menu, MF_POPUP, (UINT_PTR)sound, L"Play sound through");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     add(menu, ID_TEARFREE, L"Prevent tearing (adds a few ms)\tV", g_settings.tearFree);
@@ -203,7 +232,7 @@ static void ShowMenu(POINT at)
     g_menuOpen = false;
     g_lastMouse = QpcSeconds();
     DestroyMenu(menu);
-    if (id) Command(id, outputs);
+    if (id) Command(id);
 }
 
 static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)

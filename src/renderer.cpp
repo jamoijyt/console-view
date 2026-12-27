@@ -21,8 +21,8 @@ static HANDLE g_quit, g_wake;
 static HWND g_hwnd;
 
 static std::mutex g_lock;
-static ComPtr<IMFSample> g_pending;
-static int g_pendW, g_pendH, g_pendStride;
+static Frame g_pending;
+static bool g_havePending;
 static int g_winW, g_winH;
 static bool g_dropPicture;
 static std::wstring g_status = L"Starting\x2026", g_toast;
@@ -38,12 +38,13 @@ struct Gfx
     ComPtr<ID3D11PixelShader> psConvert, psScale;
     ComPtr<ID3D11SamplerState> sampler;
     ComPtr<ID3D11Buffer> cb;
-    ComPtr<ID3D11Texture2D> yuv;
-    ComPtr<ID3D11ShaderResourceView> yuvSrv, rgbSrv;
+    ComPtr<ID3D11Texture2D> yuv, chroma;     // chroma is only used for NV12
+    ComPtr<ID3D11ShaderResourceView> yuvSrv, chromaSrv, rgbSrv;
     ComPtr<ID3D11RenderTargetView> rgbRtv;
     ComPtr<ID2D1DeviceContext> d2d;
     ComPtr<ID2D1Bitmap1> d2dTarget;
     ComPtr<IDWriteFactory> dwrite;
+    Pixels pixels = Pixels::YUY2;
     int srcW = 0, srcH = 0, w = 0, h = 0;
     bool tearing = false, hasPicture = false;
 };
@@ -89,7 +90,7 @@ static HRESULT CreateGfx(Gfx& g)
     samp.AddressU = samp.AddressV = samp.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
     samp.MaxLOD = D3D11_FLOAT32_MAX;
     if (FAILED(hr = g.device->CreateSamplerState(&samp, &g.sampler))) return hr;
-    CD3D11_BUFFER_DESC bd(32, D3D11_BIND_CONSTANT_BUFFER);
+    CD3D11_BUFFER_DESC bd(48, D3D11_BIND_CONSTANT_BUFFER);
     if (FAILED(hr = g.device->CreateBuffer(&bd, nullptr, &g.cb))) return hr;
 
     ComPtr<ID2D1Factory1> d2dFactory;
@@ -124,90 +125,143 @@ static HRESULT EnsureBackBuffer(Gfx& g, int w, int h)
     return S_OK;
 }
 
-static HRESULT EnsureSource(Gfx& g, int w, int h)
+size_t FrameBytes(const FrameFormat& f)
 {
-    if (g.yuv && g.srcW == w && g.srcH == h) return S_OK;
+    const size_t row = size_t(std::abs(f.stride));
+    return f.pixels == Pixels::NV12 ? row * f.height * 3 / 2 : row * f.height;
+}
+
+static HRESULT MakePlane(Gfx& g, DXGI_FORMAT format, int w, int h, ComPtr<ID3D11Texture2D>& tex, ComPtr<ID3D11ShaderResourceView>& srv)
+{
+    CD3D11_TEXTURE2D_DESC desc(format, w, h, 1, 1, D3D11_BIND_SHADER_RESOURCE, D3D11_USAGE_DYNAMIC, D3D11_CPU_ACCESS_WRITE);
+    HRESULT hr = g.device->CreateTexture2D(&desc, nullptr, &tex);
+    return FAILED(hr) ? hr : g.device->CreateShaderResourceView(tex.Get(), nullptr, &srv);
+}
+
+static HRESULT EnsureSource(Gfx& g, const FrameFormat& f)
+{
+    if (g.yuv && g.srcW == f.width && g.srcH == f.height && g.pixels == f.pixels) return S_OK;
     HRESULT hr;
-    CD3D11_TEXTURE2D_DESC yd(DXGI_FORMAT_R8G8B8A8_UNORM, w / 2, h, 1, 1, D3D11_BIND_SHADER_RESOURCE,
-        D3D11_USAGE_DYNAMIC, D3D11_CPU_ACCESS_WRITE);
-    CD3D11_TEXTURE2D_DESC rd(DXGI_FORMAT_R8G8B8A8_UNORM, w, h, 1, 1, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET);
     ComPtr<ID3D11Texture2D> rgb;
-    g.yuv.Reset(); g.yuvSrv.Reset(); g.rgbSrv.Reset(); g.rgbRtv.Reset();
-    if (FAILED(hr = g.device->CreateTexture2D(&yd, nullptr, &g.yuv))) return hr;
-    if (FAILED(hr = g.device->CreateShaderResourceView(g.yuv.Get(), nullptr, &g.yuvSrv))) return hr;
+    g.yuv.Reset(); g.chroma.Reset(); g.yuvSrv.Reset(); g.chromaSrv.Reset(); g.rgbSrv.Reset(); g.rgbRtv.Reset();
+    g.hasPicture = false;
+    CD3D11_TEXTURE2D_DESC rd(DXGI_FORMAT_R8G8B8A8_UNORM, f.width, f.height, 1, 1, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET);
     if (FAILED(hr = g.device->CreateTexture2D(&rd, nullptr, &rgb))) return hr;
     if (FAILED(hr = g.device->CreateShaderResourceView(rgb.Get(), nullptr, &g.rgbSrv))) return hr;
     if (FAILED(hr = g.device->CreateRenderTargetView(rgb.Get(), nullptr, &g.rgbRtv))) return hr;
-    g.srcW = w;
-    g.srcH = h;
-    g.hasPicture = false;
+    if (f.pixels == Pixels::NV12)
+    {
+        if (FAILED(hr = MakePlane(g, DXGI_FORMAT_R8G8_UNORM, f.width / 2, f.height / 2, g.chroma, g.chromaSrv))) return hr;
+        hr = MakePlane(g, DXGI_FORMAT_R8_UNORM, f.width, f.height, g.yuv, g.yuvSrv);
+    }
+    else if (f.pixels == Pixels::RGB32 || f.pixels == Pixels::RGB24)
+        hr = MakePlane(g, DXGI_FORMAT_B8G8R8A8_UNORM, f.width, f.height, g.yuv, g.yuvSrv);
+    else
+        hr = MakePlane(g, DXGI_FORMAT_R8G8B8A8_UNORM, f.width / 2, f.height, g.yuv, g.yuvSrv);
+    if (FAILED(hr)) return hr;
+    g.pixels = f.pixels;
+    g.srcW = f.width;
+    g.srcH = f.height;
     return S_OK;
 }
 
-static HRESULT Upload(Gfx& g, IMFSample* sample, int w, int h, int stride)
+static HRESULT CopyPlane(Gfx& g, ID3D11Texture2D* tex, const BYTE* src, ptrdiff_t pitch, size_t row, int rows, bool expand24)
 {
-    HRESULT hr = EnsureSource(g, w, h);
-    if (FAILED(hr)) return hr;
-    ComPtr<IMFMediaBuffer> buffer;
-    if (FAILED(sample->GetBufferByIndex(0, &buffer))) return S_FALSE;
-
-    BYTE* src = nullptr;
-    LONG pitch = stride;
-    DWORD length = 0;
-    ComPtr<IMF2DBuffer> buffer2d;
-    bool locked2d = SUCCEEDED(buffer.As(&buffer2d)) && SUCCEEDED(buffer2d->Lock2D(&src, &pitch));
-    if (!locked2d)
-    {
-        pitch = stride;
-        if (FAILED(buffer->Lock(&src, nullptr, &length))) return S_FALSE;
-        if (length < DWORD(stride) * DWORD(h)) { buffer->Unlock(); return S_FALSE; }   // torn USB frame: keep the last one
-    }
     D3D11_MAPPED_SUBRESOURCE map{};
-    hr = g.ctx->Map(g.yuv.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &map);
-    if (SUCCEEDED(hr))
+    HRESULT hr = g.ctx->Map(tex, 0, D3D11_MAP_WRITE_DISCARD, 0, &map);
+    if (FAILED(hr)) return hr;
+    BYTE* dst = static_cast<BYTE*>(map.pData);
+    if (expand24)
     {
-        const size_t row = size_t(w) * 2;
-        BYTE* dst = static_cast<BYTE*>(map.pData);
-        if (pitch == LONG(row) && map.RowPitch == row) memcpy(dst, src, row * h);
-        else for (int y = 0; y < h; y++) memcpy(dst + size_t(y) * map.RowPitch, src + ptrdiff_t(y) * pitch, row);
-        g.ctx->Unmap(g.yuv.Get(), 0);
-        g.hasPicture = true;
+        for (int y = 0; y < rows; y++)
+        {
+            const BYTE* s = src + y * pitch;
+            UINT32* d = reinterpret_cast<UINT32*>(dst + size_t(y) * map.RowPitch);
+            for (size_t x = 0; x < row / 3; x++, s += 3) d[x] = 0xFF000000u | UINT32(s[2]) << 16 | UINT32(s[1]) << 8 | s[0];
+        }
     }
-    if (locked2d) buffer2d->Unlock2D(); else buffer->Unlock();
+    else if (pitch == ptrdiff_t(row) && map.RowPitch == row) memcpy(dst, src, row * rows);
+    else for (int y = 0; y < rows; y++) memcpy(dst + size_t(y) * map.RowPitch, src + y * pitch, row);
+    g.ctx->Unmap(tex, 0);
+    return S_OK;
+}
+
+static HRESULT UploadPixels(Gfx& g, const FrameFormat& f, const BYTE* top, ptrdiff_t pitch)
+{
+    HRESULT hr;
+    size_t row = size_t(f.width) * 2;
+    if (f.pixels == Pixels::NV12)
+    {
+        row = f.width;
+        if (FAILED(hr = CopyPlane(g, g.chroma.Get(), top + pitch * f.height, pitch, row, f.height / 2, false))) return hr;
+    }
+    else if (f.pixels == Pixels::RGB32) row = size_t(f.width) * 4;
+    else if (f.pixels == Pixels::RGB24) row = size_t(f.width) * 3;
+    hr = CopyPlane(g, g.yuv.Get(), top, pitch, row, f.height, f.pixels == Pixels::RGB24);
+    if (SUCCEEDED(hr)) g.hasPicture = true;
     return hr;
 }
 
-static void Draw(Gfx& g, ID3D11RenderTargetView* rtv, ID3D11PixelShader* ps, ID3D11ShaderResourceView* srv,
+static HRESULT Upload(Gfx& g, const Frame& frame)
+{
+    const FrameFormat& f = frame.format;
+    HRESULT hr = EnsureSource(g, f);
+    if (FAILED(hr)) return hr;
+    // Bottom-up pictures start at the last row in memory and are read backwards.
+    const ptrdiff_t start = f.stride < 0 ? -ptrdiff_t(f.stride) * (f.height - 1) : 0;
+    if (frame.bytes)
+        return frame.bytes->size() < FrameBytes(f) ? S_FALSE : UploadPixels(g, f, frame.bytes->data() + start, f.stride);
+
+    ComPtr<IMFMediaBuffer> buffer;
+    if (FAILED(frame.sample->GetBufferByIndex(0, &buffer))) return S_FALSE;
+    BYTE* src = nullptr;
+    LONG pitch = 0;
+    ComPtr<IMF2DBuffer> buffer2d;
+    if (SUCCEEDED(buffer.As(&buffer2d)) && SUCCEEDED(buffer2d->Lock2D(&src, &pitch)))
+    {
+        hr = UploadPixels(g, f, src, pitch);
+        buffer2d->Unlock2D();
+        return hr;
+    }
+    DWORD length = 0;
+    if (FAILED(buffer->Lock(&src, nullptr, &length))) return S_FALSE;
+    hr = length < FrameBytes(f) ? S_FALSE : UploadPixels(g, f, src + start, f.stride);   // too short = torn frame: keep the last one
+    buffer->Unlock();
+    return hr;
+}
+
+static void Draw(Gfx& g, ID3D11RenderTargetView* rtv, ID3D11PixelShader* ps, ID3D11ShaderResourceView* srv, ID3D11ShaderResourceView* srv2,
     float x, float y, float w, float h)
 {
     D3D11_VIEWPORT vp{ x, y, w, h, 0, 1 };
-    ID3D11ShaderResourceView* none = nullptr;
-    g.ctx->PSSetShaderResources(0, 1, &none);
+    ID3D11ShaderResourceView* none[2] = {};
+    ID3D11ShaderResourceView* views[2] = { srv, srv2 };
+    g.ctx->PSSetShaderResources(0, 2, none);
     g.ctx->OMSetRenderTargets(1, &rtv, nullptr);
     g.ctx->RSSetViewports(1, &vp);
     g.ctx->PSSetShader(ps, nullptr, 0);
-    g.ctx->PSSetShaderResources(0, 1, &srv);
+    g.ctx->PSSetShaderResources(0, 2, views);
     g.ctx->Draw(3, 0);
 }
 
 static void DrawPicture(Gfx& g)
 {
     const bool full = g_settings.fullRange, sd = g_settings.bt601;
-    const float cb[8] = {
+    struct { float v[8]; int mode; float height, pad[2]; } cb = { {
         full ? 0.0f : 16.0f / 255, full ? 1.0f : 255.0f / 219, full ? 1.0f : 255.0f / 224, float(g.srcW),
-        sd ? 1.402f : 1.5748f, sd ? 0.344136f : 0.187324f, sd ? 0.714136f : 0.468124f, sd ? 1.772f : 1.8556f };
-    g.ctx->UpdateSubresource(g.cb.Get(), 0, nullptr, cb, 0, 0);
+        sd ? 1.402f : 1.5748f, sd ? 0.344136f : 0.187324f, sd ? 0.714136f : 0.468124f, sd ? 1.772f : 1.8556f }, (int)g.pixels, float(g.srcH), {} };
+    g.ctx->UpdateSubresource(g.cb.Get(), 0, nullptr, &cb, 0, 0);
     g.ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     g.ctx->IASetInputLayout(nullptr);
     g.ctx->VSSetShader(g.vs.Get(), nullptr, 0);
     g.ctx->PSSetConstantBuffers(0, 1, g.cb.GetAddressOf());
     g.ctx->PSSetSamplers(0, 1, g.sampler.GetAddressOf());
 
-    Draw(g, g.rgbRtv.Get(), g.psConvert.Get(), g.yuvSrv.Get(), 0, 0, float(g.srcW), float(g.srcH));
+    Draw(g, g.rgbRtv.Get(), g.psConvert.Get(), g.yuvSrv.Get(), g.chromaSrv.Get(), 0, 0, float(g.srcW), float(g.srcH));
     // Whole-pixel fit, so a 1080p picture on a 1080p screen is shown exactly 1:1.
     const double scale = std::min(double(g.w) / g.srcW, double(g.h) / g.srcH);
     const double w = std::round(g.srcW * scale), h = std::round(g.srcH * scale);
-    Draw(g, g.backRtv.Get(), g.psScale.Get(), g.rgbSrv.Get(),
+    Draw(g, g.backRtv.Get(), g.psScale.Get(), g.rgbSrv.Get(), nullptr,
         float(std::floor((g.w - w) / 2)), float(std::floor((g.h - h) / 2)), float(w), float(h));
 }
 
@@ -235,13 +289,17 @@ static void DrawLabel(Gfx& g, const std::wstring& text, float size, DWRITE_TEXT_
 
 static std::wstring StatsText()
 {
-    wchar_t buf[400];
-    swprintf_s(buf,
-        L"%d\x00D7%d  %.1f fps  %s\nVideo: %.1f ms from card to display queue\nAudio: %.1f ms buffered (card %.1f ms, output %.1f ms)\nAudio dropouts: %d",
+    VideoDevice card;
+    wchar_t buf[500];
+    std::wstring text = GetCurrentCard(card) ? DescribeDevice(card) : L"No capture card";
+    swprintf_s(buf, L"\n%d\x00D7%d  %.1f fps  %s\nVideo: %.1f ms %s\n",
         g_stats.width.load(), g_stats.height.load(), g_stats.fps.load(), g_stats.compressed ? L"MJPEG" : L"uncompressed",
-        g_stats.videoMs.load(), g_stats.audioMs.load(), g_stats.capPeriodMs.load(), g_stats.renPeriodMs.load(),
-        g_stats.audioDropouts.load());
-    return buf;
+        g_stats.videoMs.load(), g_stats.driverStamp ? L"from card to display queue" : L"in this app");
+    text += buf;
+    if (!g_stats.audioRunning) return text + L"Audio: no sound input (right-click > Take sound from)";
+    swprintf_s(buf, L"Audio: %.1f ms buffered (card %.1f ms, output %.1f ms)\nAudio dropouts: %d",
+        g_stats.audioMs.load(), g_stats.capPeriodMs.load(), g_stats.renPeriodMs.load(), g_stats.audioDropouts.load());
+    return text + buf;
 }
 
 static HRESULT Paint(Gfx& g, const std::wstring& status, const std::wstring& toast)
@@ -293,13 +351,16 @@ static void RenderThread()
             ready = SUCCEEDED(hr);
             if (!ready) { Log(L"render: init failed 0x%08X", (unsigned)hr); continue; }
         }
-        ComPtr<IMFSample> sample;
+        Frame frame;
+        bool haveFrame;
         std::wstring status, toast;
-        int sw, sh, stride, w, h;
+        int w, h;
         {
             std::lock_guard<std::mutex> guard(g_lock);
-            sample.Swap(g_pending);
-            sw = g_pendW; sh = g_pendH; stride = g_pendStride;
+            frame = std::move(g_pending);
+            haveFrame = g_havePending;
+            g_pending = Frame();
+            g_havePending = false;
             w = g_winW; h = g_winH;
             status = g_status;
             if (QpcSeconds() < g_toastUntil) toast = g_toast;
@@ -308,7 +369,7 @@ static void RenderThread()
         if (w <= 0 || h <= 0) continue;    // minimised
 
         HRESULT hr = EnsureBackBuffer(g, w, h);
-        if (SUCCEEDED(hr) && sample) hr = Upload(g, sample.Get(), sw, sh, stride);
+        if (SUCCEEDED(hr) && haveFrame) hr = Upload(g, frame);
         if (SUCCEEDED(hr)) hr = Paint(g, status, toast);
         if (FAILED(hr))
         {
@@ -317,14 +378,15 @@ static void RenderThread()
             SetEvent(g_wake);
             continue;
         }
-        if (!sample) continue;
+        if (!haveFrame) continue;
 
         UINT64 stamp = 0;    // when the driver received the frame, on the QPC clock in 100 ns units
-        if (SUCCEEDED(sample->GetUINT64(MFSampleExtension_DeviceTimestamp, &stamp)) && stamp)
-        {
-            const float ms = float((double(QpcNow()) / QpcFreq() * 1e7 - double(stamp)) / 1e4);
-            if (ms > -50 && ms < 1000) g_stats.videoMs = g_stats.videoMs * 0.95f + ms * 0.05f;
-        }
+        if (frame.sample) frame.sample->GetUINT64(MFSampleExtension_DeviceTimestamp, &stamp);
+        const double now100 = double(QpcNow()) / QpcFreq() * 1e7;
+        const double from100 = stamp ? double(stamp) : double(frame.arrived) / QpcFreq() * 1e7;
+        const float ms = float((now100 - from100) / 1e4);
+        g_stats.driverStamp = stamp != 0;
+        if (ms > -50 && ms < 1000) g_stats.videoMs = g_stats.videoMs * 0.95f + ms * 0.05f;
         frames++;
         const double now = QpcSeconds();
         if (now - since >= 1)
@@ -355,21 +417,26 @@ void RendererStop()
 {
     SetEvent(g_quit);
     if (g_thread.joinable()) g_thread.join();
-    g_pending.Reset();
+    RendererDropFrame();
 }
 
-void RendererSubmit(IMFSample* sample, int width, int height, int stride)
+void RendererSubmit(Frame&& frame)
 {
-    ComPtr<IMFSample> old;    // released after the lock
+    Frame old;    // released after the lock
     {
         std::lock_guard<std::mutex> guard(g_lock);
-        old.Swap(g_pending);
-        g_pending = sample;
-        g_pendW = width;
-        g_pendH = height;
-        g_pendStride = stride;
+        old = std::move(g_pending);
+        g_pending = std::move(frame);
+        g_havePending = true;
     }
     SetEvent(g_wake);
+}
+
+void RendererDropFrame()
+{
+    std::lock_guard<std::mutex> guard(g_lock);
+    g_pending = Frame();
+    g_havePending = false;
 }
 
 void RendererResize(int width, int height)
@@ -390,7 +457,8 @@ void RendererSetStatus(const std::wstring& text)
         std::lock_guard<std::mutex> guard(g_lock);
         g_status = text;
         g_dropPicture = true;
-        g_pending.Reset();
+        g_pending = Frame();
+        g_havePending = false;
     }
     SetEvent(g_wake);
 }
